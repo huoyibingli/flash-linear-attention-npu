@@ -122,15 +122,15 @@ public:
         const uint64_t remainder = td_.taskCount % blocks;
         const uint64_t begin = block * quotient + (block < remainder ? block : remainder);
         const uint64_t end = begin + quotient + (block < remainder ? 1 : 0);
+        seqValid_ = false;
         for (uint64_t task = begin; task < end; ++task) {
             const uint64_t batch = task / td_.valueHeads;
             const uint64_t head = task % td_.valueHeads;
-            const int32_t length = lengths_.GetValue(batch + 1);
-            if (length == 0) continue;
-            uint64_t start = lengths_.GetValue(0);
-            for (uint64_t b = 0; b < batch; ++b) start += lengths_.GetValue(b + 1);
-            RunHead(batch, head, start, static_cast<uint32_t>(length));
+            UpdateSeq(batch);
+            if (seqLength_ == 0) continue;
+            RunHead(batch, head, seqStart_, static_cast<uint32_t>(seqLength_));
         }
+        DrainPendingFlags();
         ReleaseEvents();
     }
 
@@ -190,14 +190,14 @@ private:
             rawPending_[bank] = false;
         }
         CopyInput(bank, kQueryInput, start, keyHead, count);
+        CopyInput(bank, kKeyInput, start, keyHead, count);
+        CopyInput(bank, kValueInput, start, head, count);
         CopyWindowMeta(bank, batch, head, start, position, count);
         WaitFlag<HardEvent::MTE2_V>(ready_[bank][kQueryInput]);
-        CopyInput(bank, kKeyInput, start, keyHead, count);
         Cast(ub_.GetWithOffset<float>(kWindowElements, kQueryOffset),
              ub_.GetWithOffset<bfloat16_t>(kWindowElements, kRawBaseOffset + bank * kRawBankBytes),
              RoundMode::CAST_NONE, count * kHeadDim);
         WaitFlag<HardEvent::MTE2_V>(ready_[bank][kKeyInput]);
-        CopyInput(bank, kValueInput, start, head, count);
         Cast(ub_.GetWithOffset<float>(kWindowElements, kKeyOffset),
              ub_.GetWithOffset<bfloat16_t>(kWindowElements, kRawBaseOffset + bank * kRawBankBytes + kRawInputBytes),
              RoundMode::CAST_NONE, count * kHeadDim);
@@ -466,6 +466,44 @@ private:
         outPending_[outBank] = true;
     }
 
+    __aicore__ inline void UpdateSeq(uint64_t batch)
+    {
+        if (seqValid_ && batch == seqBatch_) {
+            return;
+        }
+        if (!seqValid_ || batch < seqBatch_) {
+            seqBatch_ = 0;
+            seqStart_ = static_cast<uint64_t>(lengths_.GetValue(0));
+            seqLength_ = lengths_.GetValue(1);
+            seqEnd_ = seqStart_ + static_cast<uint64_t>(seqLength_);
+            seqValid_ = true;
+        }
+        while (seqBatch_ < batch) {
+            seqStart_ = seqEnd_;
+            ++seqBatch_;
+            seqLength_ = lengths_.GetValue(seqBatch_ + 1);
+            seqEnd_ = seqStart_ + static_cast<uint64_t>(seqLength_);
+        }
+    }
+
+    __aicore__ inline void DrainPendingFlags()
+    {
+        for (uint32_t bank = 0; bank < kBufferCount; ++bank) {
+            if (statePending_[bank]) {
+                WaitFlag<HardEvent::MTE3_V>(stateFree_[bank]);
+                statePending_[bank] = false;
+            }
+            if (outPending_[bank]) {
+                WaitFlag<HardEvent::MTE3_V>(outFree_[bank]);
+                outPending_[bank] = false;
+            }
+            if (rawPending_[bank]) {
+                WaitFlag<HardEvent::V_MTE2>(rawFree_[bank]);
+                rawPending_[bank] = false;
+            }
+        }
+    }
+
     __aicore__ inline void RunHead(uint64_t batch, uint64_t head, uint64_t start, uint32_t length)
     {
         const int32_t accepted = td_.hasAcceptedTokens ? accepted_.GetValue(batch) : 1;
@@ -482,20 +520,6 @@ private:
             for (uint32_t token = 0; token < count; ++token) {
                 ProcessToken(token, head, start + position + token, src, 1 - src);
                 src = 1 - src;
-            }
-        }
-        for (uint32_t bank = 0; bank < kBufferCount; ++bank) {
-            if (statePending_[bank]) {
-                WaitFlag<HardEvent::MTE3_V>(stateFree_[bank]);
-                statePending_[bank] = false;
-            }
-            if (outPending_[bank]) {
-                WaitFlag<HardEvent::MTE3_V>(outFree_[bank]);
-                outPending_[bank] = false;
-            }
-            if (rawPending_[bank]) {
-                WaitFlag<HardEvent::V_MTE2>(rawFree_[bank]);
-                rawPending_[bank] = false;
             }
         }
     }
@@ -531,6 +555,11 @@ private:
     bool rawPending_[kBufferCount] = {false, false};
     bool statePending_[kBufferCount] = {false, false};
     bool outPending_[kBufferCount] = {false, false};
+    uint64_t seqBatch_ = 0;
+    uint64_t seqStart_ = 0;
+    uint64_t seqEnd_ = 0;
+    int32_t seqLength_ = 0;
+    bool seqValid_ = false;
 };
 } // namespace RecurrentGatedDeltaRule
 #endif
