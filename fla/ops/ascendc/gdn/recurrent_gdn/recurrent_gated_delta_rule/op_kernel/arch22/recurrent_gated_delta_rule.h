@@ -108,6 +108,7 @@ public:
             outReady_[bank] = pipe_->AllocEventID<HardEvent::V_MTE3>();
             outFree_[bank] = pipe_->AllocEventID<HardEvent::MTE3_V>();
         }
+        stateLoadReady_ = pipe_->AllocEventID<HardEvent::MTE2_V>();
         scalarToVector_ = pipe_->AllocEventID<HardEvent::S_V>();
         vectorToScalar_ = pipe_->AllocEventID<HardEvent::V_S>();
         taskUbFree_ = pipe_->AllocEventID<HardEvent::V_MTE2>();
@@ -352,12 +353,23 @@ private:
         PipeBarrier<PIPE_V>();
     }
 
-    __aicore__ inline void LoadState(uint64_t slot, uint64_t head)
+    __aicore__ inline void LoadStateStart(uint64_t slot, uint64_t head)
     {
-        SetFlag<HardEvent::V_MTE2>(taskUbFree_);
-        WaitFlag<HardEvent::V_MTE2>(taskUbFree_);
-        SetFlag<HardEvent::MTE3_MTE2>(taskGmFree_);
-        WaitFlag<HardEvent::MTE3_MTE2>(taskGmFree_);
+        // Wait for bank 0 MTE3 drain (if an earlier task wrote from bank 0) and
+        // prior V reads before MTE2 overwrites bank 0. Bank 1 MTE3 from the
+        // previous task stays in flight and overlaps with this load.
+        if (statePending_[0]) {
+            WaitFlag<HardEvent::MTE3_V>(stateFree_[0]);
+            statePending_[0] = false;
+        }
+        if (hasTaskHistory_) {
+            SetFlag<HardEvent::V_MTE2>(taskUbFree_);
+            WaitFlag<HardEvent::V_MTE2>(taskUbFree_);
+        }
+        if (hasPendingGmWrite_ && head == lastWriteHead_) {
+            SetFlag<HardEvent::MTE3_MTE2>(taskGmFree_);
+            WaitFlag<HardEvent::MTE3_MTE2>(taskGmFree_);
+        }
         DataCopyExtParams params{kHeadDim, static_cast<uint32_t>(kHeadDim * sizeof(State)),
             static_cast<uint32_t>((td_.stateStrides[2] - kHeadDim) * sizeof(State)), 0, 0};
         DataCopyPadExtParams<State> padding{false, 0, 0, 0};
@@ -367,8 +379,12 @@ private:
         } else {
             DataCopyPad(ub_.GetWithOffset<State>(kStateElements, kSnapshotOffset), state_[stateOffset], params, padding);
         }
-        SetFlag<HardEvent::MTE2_V>(ready_[0][kQueryInput]);
-        WaitFlag<HardEvent::MTE2_V>(ready_[0][kQueryInput]);
+        SetFlag<HardEvent::MTE2_V>(stateLoadReady_);
+    }
+
+    __aicore__ inline void LoadStateWait()
+    {
+        WaitFlag<HardEvent::MTE2_V>(stateLoadReady_);
         if constexpr (!std::is_same<State, float>::value) {
             Cast(ub_.GetWithOffset<float>(kStateElements, 0), ub_.GetWithOffset<State>(kStateElements, kSnapshotOffset),
                  RoundMode::CAST_NONE, kStateElements);
@@ -407,6 +423,8 @@ private:
         }
         SetFlag<HardEvent::MTE3_V>(stateFree_[bank]);
         statePending_[bank] = true;
+        hasPendingGmWrite_ = true;
+        lastWriteHead_ = head;
     }
 
     __aicore__ inline void ProcessToken(uint32_t token, uint64_t head,
@@ -513,7 +531,9 @@ private:
         const int32_t accepted = td_.hasAcceptedTokens ? accepted_.GetValue(batch) : 1;
         const uint64_t indexBase = td_.checkpointWidth ? batch * td_.checkpointWidth : start;
         const int32_t initial = indices_.GetValue(indexBase + static_cast<uint64_t>(accepted - 1));
-        LoadState(static_cast<uint64_t>(initial), head);
+        // Launch async 64KB state load into bank 0 before PrepareWindow so MTE2
+        // overlaps with Q/K/V prep (UB >= kRawBaseOffset) and prior bank 1 MTE3.
+        LoadStateStart(static_cast<uint64_t>(initial), head);
         const float aLog = td_.hasALog ? aLog_.GetValue(head) : 0.0f;
         const float bias = td_.hasDtBias ? bias_.GetValue(head) : 0.0f;
         uint32_t src = 0;
@@ -521,11 +541,15 @@ private:
             const uint32_t bank = (position / kWindowTokens) % kBufferCount;
             const uint32_t count = length - position < kWindowTokens ? length - position : kWindowTokens;
             PrepareWindow(bank, batch, head, start + position, position, count, aLog, bias);
+            if (position == 0) {
+                LoadStateWait();
+            }
             for (uint32_t token = 0; token < count; ++token) {
                 ProcessToken(token, head, start + position + token, src, 1 - src);
                 src = 1 - src;
             }
         }
+        hasTaskHistory_ = true;
     }
 
     __aicore__ inline void ReleaseEvents()
@@ -538,6 +562,7 @@ private:
             pipe_->ReleaseEventID<HardEvent::V_MTE3>(outReady_[bank]);
             pipe_->ReleaseEventID<HardEvent::MTE3_V>(outFree_[bank]);
         }
+        pipe_->ReleaseEventID<HardEvent::MTE2_V>(stateLoadReady_);
         pipe_->ReleaseEventID<HardEvent::S_V>(scalarToVector_);
         pipe_->ReleaseEventID<HardEvent::V_S>(vectorToScalar_);
         pipe_->ReleaseEventID<HardEvent::V_MTE2>(taskUbFree_);
@@ -555,10 +580,13 @@ private:
     GlobalTensor<float> aLog_, bias_;
     TEventID ready_[kBufferCount][kQkvInputCount], rawFree_[kBufferCount];
     TEventID stateReady_[kBufferCount], stateFree_[kBufferCount], outReady_[kBufferCount], outFree_[kBufferCount];
-    TEventID scalarToVector_, vectorToScalar_, taskUbFree_, taskGmFree_;
+    TEventID stateLoadReady_, scalarToVector_, vectorToScalar_, taskUbFree_, taskGmFree_;
     bool rawPending_[kBufferCount] = {false, false};
     bool statePending_[kBufferCount] = {false, false};
     bool outPending_[kBufferCount] = {false, false};
+    bool hasTaskHistory_ = false;
+    bool hasPendingGmWrite_ = false;
+    uint64_t lastWriteHead_ = 0;
     uint64_t seqBatch_ = 0;
     uint64_t seqStart_ = 0;
     uint64_t seqEnd_ = 0;
