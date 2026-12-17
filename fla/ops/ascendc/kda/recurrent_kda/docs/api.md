@@ -32,6 +32,14 @@ Shape 符号统一引用 [KDA 模型符号表](../../README.md#model-shape-symbo
 | `dt_bias` | 可选 | `[H_v*K]` 或 `[H_v,K]` | FP32 | ND | raw gate 偏置 |
 | `num_accepted_tokens` | 可选 | `[seq_num]` | INT32/INT64 | ND | 必须与 `ssm_state_indices` 一起传 |
 
+**空 tensor 不支持**：`q/k/v/g/beta` 与输出 `out` 的各个轴（BSND：`B/T/H_k/H_v/K/V`；
+TND：`T/H_k/H_v/K/V`）均须 ≥ 1，`initial_state` 的 `state_capacity` 维亦须 ≥ 1；任一轴为 0 的
+张量在 aclnn `GetWorkspaceSize` 阶段返回 `161002`（`ACLNN_ERR_PARAM_INVALID`）。
+
+注意区分**空序列**与**空 tensor**：变长场景下 `cu_seqlens` 中相邻 offset 相等表示该段长度为 0，
+空序列是支持的（不产生 token 输出，也不读取 `ssm_state_indices`/`num_accepted_tokens` 或 state，
+见 [design.md](design.md)）；「空 tensor」指张量某个维度为 0，二者语义不同。
+
 ### 2.2 输出
 
 | 名称 | Shape | Dtype | 说明 |
@@ -98,7 +106,7 @@ shape、storage、stride 和 offset，kernel 按 tiling
 另外传入独立的 `finalState` 输出，仅为该输出保留一次必要的 `ViewCopy`。`cuSeqlensOptional` 为空时，BSND
 按 batch 行划分序列，TND 视为一条序列；提供时仅在 host 检查 rank/dtype，具体 offset 值由 device kernel 读取，
 因而可在 ACLGraph capture/replay 中变化。首项必须为 0，offset 必须单调不减，末项不得超过输入 token capacity，
-A2/A3 和 A5 均按固定时间窗口处理每段序列，不再限制每段长度为 8。
+A2/A3、A5 和 A6 均按固定时间窗口处理每段序列，不再限制每段长度为 8。
 输入、输出、workspace 和 executor 必须保持有效，直到 stream 完成。
 
 ### 3.2 调用示例
@@ -187,13 +195,16 @@ recurrent_kda<RKDA_TPL_V_FIRST><<<blockDim, nullptr, stream>>>(
 
 | `KERNEL_MODE` | 适用平台/路径 | host 选择条件 |
 | --- | --- | --- |
-| `RKDA_TPL_COMPAT` (0) | A2/A3 | 非 A5 |
-| `RKDA_TPL_V_FIRST` (1) | A5 V-first 通用 | `state_v_first=true`，不满足常用融合条件 |
-| `RKDA_TPL_K_FIRST` (2) | A5 K-first 通用 | `state_v_first=false`，不满足常用融合条件 |
-| `RKDA_TPL_V_FIRST_FUSED` (3) | A5 V-first 常用融合 | `state_v_first=true`，满足常用融合条件 |
-| `RKDA_TPL_K_FIRST_FUSED` (4) | A5 K-first 常用融合 | `state_v_first=false`，满足常用融合条件 |
+| `RKDA_TPL_COMPAT` (0) | A2/A3 | 非 A5、非 A6 |
+| `RKDA_TPL_V_FIRST` (1) | A5/A6 V-first 通用 | `state_v_first=true`，不满足常用融合条件 |
+| `RKDA_TPL_K_FIRST` (2) | A5/A6 K-first 通用 | `state_v_first=false`，不满足常用融合条件 |
+| `RKDA_TPL_V_FIRST_FUSED` (3) | A5/A6 V-first 常用融合 | `state_v_first=true`，满足常用融合条件 |
+| `RKDA_TPL_K_FIRST_FUSED` (4) | A5/A6 K-first 常用融合 | `state_v_first=false`，满足常用融合条件 |
 
-常用融合条件为 norm、raw gate、dt_bias、beta sigmoid 同时开启，且 `allow_neg_eigval=false`、`safe_gate=false`；具体由 host 的 `a5VfFlags` 决定。A5 的 V=128/V=256 共用上述四种模式，FP32/BF16 State 使用各自的 dtype 编译实例。
+常用融合条件为 norm、raw gate、dt_bias、beta sigmoid 同时开启，且 `allow_neg_eigval=false`、
+`safe_gate=false`；A5 由 host 的 `a5VfFlags` 决定，A6 直接按上述属性组合判定。
+A5/A6 的 V=128/V=256 共用上述四种模式，FP32/BF16 State 使用各自的 dtype 编译实例。
+A6 的 V=256 在 arch92 engine 内按 128 切片串行处理。
 
 直调通路只作为 route/诊断入口；公开 Python 和 aclnn API 负责完整参数校验。直调通路按连续物理地址或 tiling data 中的 Q/K/V/state stride 解释 GM 地址；非连续直调必须使用
 与实际 view shape、stride 和首地址匹配的 host tiling 结果。
@@ -213,15 +224,20 @@ recurrent_kda<RKDA_TPL_V_FIRST><<<blockDim, nullptr, stream>>>(
   回退连续化；token/head 置换或正 stride 重叠 descriptor 返回参数错误。
 - 未传 `ssm_state_indices` 时 `state_capacity=seq_num`；传入后容量可大于序列数，所有有效 slot 必须位于 `[0,state_capacity)`。
 - `ssm_state_indices` 支持 packed `[T]` 和 speculative `[seq_num,max_step]`；活跃序列不得共享正在写入的 state slot。
-- 空序列不读取 `ssm_state_indices/num_accepted_tokens`，也不读写 state pool。
+- 空序列（`cu_seqlens` 中相邻 offset 相等）受支持：不产生 token 输出，也不读取
+  `ssm_state_indices/num_accepted_tokens` 或 state pool；空 tensor（任一轴为 0）不支持，见 2.1 节。
 - `cu_seqlens` 可选；为空时 BSND 按 batch 行划分，TND 视为一条序列。提供时首项必须为 0，offset
   必须单调不减，末项为有效 token 数且不得超过输入
   token capacity；相邻差值为序列长度。这些值约束由 device kernel 检查，host 只检查 shape/dtype。
 - 末项小于 capacity 时，kernel 仅处理有效前缀并逐行跳过零长度序列；padding tail 输出不作保证。
 - state 支持 V-first 与 K-first，支持 FP32/BF16，以及原位/非原位 final state。
 - 非连续 state 仅允许 slot/head 外层维存在间隔，最后两维必须为行主序稠密矩阵，且外层地址区间不得重叠。
-- A2/A3 支持超过 8 token 的 dense/varlen 序列，内部以最多 8 token 的窗口顺序递推；A5 的 V=128/V=256 路径均支持长序列，内部以最多 4 token 的窗口顺序递推。Token 容量和元数据宽度须能由现有 uint32 tiling 字段表示，地址计算使用 64 位并保留容量校验。
-- 仅支持 `layout="BSND"` 和 `layout="TND"`。
+- A2/A3 支持超过 8 token 的 dense/varlen 序列，内部以最多 8 token 的窗口顺序递推；
+  A5 的 V=128/V=256 路径均支持长序列，内部以最多 4 token 的窗口顺序递推；
+  A6（`ascend960dt`）的 V=128/V=256 按 token 直接递推，不限制每段长度。Token 容量和元数据宽度
+  须能由现有 uint32 tiling 字段表示，地址计算使用 64 位并保留容量校验。
+- 仅支持 `layout="BSND"` 和 `layout="TND"`。ACLNN `layout=nullptr` 返回
+  `161002`（`ACLNN_ERR_PARAM_INVALID`）。
 - `use_gate_in_kernel=false` 时 `A_log/dt_bias/safe_gate` 必须为空或 false。
 
 ## 8. 异常与返回码
@@ -229,8 +245,9 @@ recurrent_kda<RKDA_TPL_V_FIRST><<<blockDim, nullptr, stream>>>(
 | 条件 | 返回码/异常 |
 | --- | --- |
 | workspaceSize 或 executor 为空 | `ACLNN_ERR_PARAM_NULLPTR` |
-| 必选 tensor 为空 | `ACLNN_ERR_PARAM_INVALID` |
+| 必选 tensor 为空 | `ACLNN_ERR_PARAM_NULLPTR` |
 | rank/shape/dtype/layout 或属性组合非法 | `ACLNN_ERR_PARAM_INVALID` |
+| shape 含 0 维（空 tensor） | `ACLNN_ERR_PARAM_INVALID`（`161002`） |
 | 内部 tensor 创建或 L0 调用失败 | `ACLNN_ERR_INNER_NULLPTR` |
 | Python 输入不是 NPU tensor 或 runtime/op_api 未加载 | `RuntimeError` |
 
