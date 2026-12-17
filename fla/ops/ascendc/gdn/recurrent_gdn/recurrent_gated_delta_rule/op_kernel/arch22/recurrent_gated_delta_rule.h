@@ -113,6 +113,8 @@ public:
         vectorToScalar_ = pipe_->AllocEventID<HardEvent::V_S>();
         taskUbFree_ = pipe_->AllocEventID<HardEvent::V_MTE2>();
         taskGmFree_ = pipe_->AllocEventID<HardEvent::MTE3_MTE2>();
+        const uint64_t headSpan = (kHeadDim - 1) * td_.stateStrides[2] + kHeadDim;
+        stateHeadsDisjoint_ = td_.stateStrides[1] >= headSpan;
     }
 
     __aicore__ inline void Process()
@@ -154,7 +156,8 @@ private:
     }
 
     __aicore__ inline void CopyWindowMeta(uint32_t bank, uint64_t batch, uint64_t head,
-                                          uint64_t start, uint32_t position, uint32_t count)
+                                          uint64_t start, uint32_t position, uint32_t count,
+                                          int32_t decodeSlot = -1)
     {
         auto betaRaw = ub_.GetWithOffset<Beta>(kWindowTokens, kRawBaseOffset + bank * kRawBankBytes + kRawBetaOffset);
         auto gateRaw = ub_.GetWithOffset<Gate>(kWindowTokens, kRawBaseOffset + bank * kRawBankBytes + kRawGateOffset);
@@ -172,7 +175,7 @@ private:
             if (td_.hasGama) {
                 gateRaw.SetValue(i, static_cast<Gate>(gate_.GetValue((start + i) * td_.valueHeads + head)));
             }
-            slots.SetValue(i, indices_.GetValue(indexBase + i));
+            slots.SetValue(i, decodeSlot >= 0 ? decodeSlot : indices_.GetValue(indexBase + i));
         }
         // GM metadata is gathered once per window; all gate/beta arithmetic
         // below is vectorized over the padded window.
@@ -181,7 +184,7 @@ private:
 
     __aicore__ inline void PrepareWindow(uint32_t bank, uint64_t batch, uint64_t head,
                                          uint64_t start, uint32_t position, uint32_t count,
-                                         float aLog, float bias)
+                                         float aLog, float bias, bool reuseQk = false, int32_t decodeSlot = -1)
     {
         auto betaRaw = ub_.GetWithOffset<Beta>(kWindowTokens, kRawBaseOffset + bank * kRawBankBytes + kRawBetaOffset);
         auto gateRaw = ub_.GetWithOffset<Gate>(kWindowTokens, kRawBaseOffset + bank * kRawBankBytes + kRawGateOffset);
@@ -190,18 +193,22 @@ private:
             WaitFlag<HardEvent::V_MTE2>(rawFree_[bank]);
             rawPending_[bank] = false;
         }
-        CopyInput(bank, kQueryInput, start, keyHead, count);
-        CopyInput(bank, kKeyInput, start, keyHead, count);
+        if (!reuseQk) {
+            CopyInput(bank, kQueryInput, start, keyHead, count);
+            CopyInput(bank, kKeyInput, start, keyHead, count);
+        }
         CopyInput(bank, kValueInput, start, head, count);
-        CopyWindowMeta(bank, batch, head, start, position, count);
-        WaitFlag<HardEvent::MTE2_V>(ready_[bank][kQueryInput]);
-        Cast(ub_.GetWithOffset<float>(kWindowElements, kQueryOffset),
-             ub_.GetWithOffset<bfloat16_t>(kWindowElements, kRawBaseOffset + bank * kRawBankBytes),
-             RoundMode::CAST_NONE, count * kHeadDim);
-        WaitFlag<HardEvent::MTE2_V>(ready_[bank][kKeyInput]);
-        Cast(ub_.GetWithOffset<float>(kWindowElements, kKeyOffset),
-             ub_.GetWithOffset<bfloat16_t>(kWindowElements, kRawBaseOffset + bank * kRawBankBytes + kRawInputBytes),
-             RoundMode::CAST_NONE, count * kHeadDim);
+        CopyWindowMeta(bank, batch, head, start, position, count, decodeSlot);
+        if (!reuseQk) {
+            WaitFlag<HardEvent::MTE2_V>(ready_[bank][kQueryInput]);
+            Cast(ub_.GetWithOffset<float>(kWindowElements, kQueryOffset),
+                 ub_.GetWithOffset<bfloat16_t>(kWindowElements, kRawBaseOffset + bank * kRawBankBytes),
+                 RoundMode::CAST_NONE, count * kHeadDim);
+            WaitFlag<HardEvent::MTE2_V>(ready_[bank][kKeyInput]);
+            Cast(ub_.GetWithOffset<float>(kWindowElements, kKeyOffset),
+                 ub_.GetWithOffset<bfloat16_t>(kWindowElements, kRawBaseOffset + bank * kRawBankBytes + kRawInputBytes),
+                 RoundMode::CAST_NONE, count * kHeadDim);
+        }
         WaitFlag<HardEvent::MTE2_V>(ready_[bank][kValueInput]);
         Cast(ub_.GetWithOffset<float>(kWindowElements, kValueOffset),
              ub_.GetWithOffset<bfloat16_t>(
@@ -285,14 +292,18 @@ private:
         PipeBarrier<PIPE_V>();
         SetFlag<HardEvent::V_MTE2>(rawFree_[bank]);
         rawPending_[bank] = true;
-        auto q = ub_.GetWithOffset<float>(kWindowElements, kQueryOffset);
-        auto k = ub_.GetWithOffset<float>(kWindowElements, kKeyOffset);
-        if constexpr (USE_QK_L2NORM) {
-            NormalizeWindow(q, count);
-            NormalizeWindow(k, count);
+        // ProcessToken only reads Q/K. A sibling V head in the same GVA group
+        // reuses the normalized & scaled Q/K already resident in UB.
+        if (!reuseQk) {
+            auto q = ub_.GetWithOffset<float>(kWindowElements, kQueryOffset);
+            auto k = ub_.GetWithOffset<float>(kWindowElements, kKeyOffset);
+            if constexpr (USE_QK_L2NORM) {
+                NormalizeWindow(q, count);
+                NormalizeWindow(k, count);
+            }
+            Muls(q, q, td_.scale, count * kHeadDim);
+            PipeBarrier<PIPE_V>();
         }
-        Muls(q, q, td_.scale, count * kHeadDim);
-        PipeBarrier<PIPE_V>();
         // ProcessToken reads the vector-produced beta/alpha through GetValue (S pipe).
         SetFlag<HardEvent::V_S>(vectorToScalar_);
         WaitFlag<HardEvent::V_S>(vectorToScalar_);
@@ -366,7 +377,7 @@ private:
             SetFlag<HardEvent::V_MTE2>(taskUbFree_);
             WaitFlag<HardEvent::V_MTE2>(taskUbFree_);
         }
-        if (hasPendingGmWrite_ && head == lastWriteHead_) {
+        if (hasPendingGmWrite_ && (!stateHeadsDisjoint_ || head == lastWriteHead_)) {
             SetFlag<HardEvent::MTE3_MTE2>(taskGmFree_);
             WaitFlag<HardEvent::MTE3_MTE2>(taskGmFree_);
         }
@@ -528,8 +539,29 @@ private:
 
     __aicore__ inline void RunHead(uint64_t batch, uint64_t head, uint64_t start, uint32_t length)
     {
-        const int32_t accepted = td_.hasAcceptedTokens ? accepted_.GetValue(batch) : 1;
         const uint64_t indexBase = td_.checkpointWidth ? batch * td_.checkpointWidth : start;
+        if (length == 1 && !td_.hasAcceptedTokens) {
+            const uint64_t keyHead = head / (td_.valueHeads / td_.keyHeads);
+            const bool sameReq = hasLastDecode_ && lastDecodeBatch_ == batch;
+            const int32_t initial = sameReq ? lastDecodeSlot_ : indices_.GetValue(indexBase);
+            const bool reuseQk = sameReq && lastDecodeKeyHead_ == keyHead;
+            // Launch async 64KB state load into bank 0 before PrepareWindow so MTE2
+            // overlaps with V/meta prep (UB >= kRawBaseOffset) and prior bank 1 MTE3.
+            LoadStateStart(static_cast<uint64_t>(initial), head);
+            const float aLog = td_.hasALog ? aLog_.GetValue(head) : 0.0f;
+            const float bias = td_.hasDtBias ? bias_.GetValue(head) : 0.0f;
+            PrepareWindow(0, batch, head, start, 0, 1, aLog, bias, reuseQk, initial);
+            LoadStateWait();
+            ProcessToken(0, head, start, 0, 1);
+            hasLastDecode_ = true;
+            lastDecodeBatch_ = batch;
+            lastDecodeKeyHead_ = keyHead;
+            lastDecodeSlot_ = initial;
+            hasTaskHistory_ = true;
+            return;
+        }
+        hasLastDecode_ = false;
+        const int32_t accepted = td_.hasAcceptedTokens ? accepted_.GetValue(batch) : 1;
         const int32_t initial = indices_.GetValue(indexBase + static_cast<uint64_t>(accepted - 1));
         // Launch async 64KB state load into bank 0 before PrepareWindow so MTE2
         // overlaps with Q/K/V prep (UB >= kRawBaseOffset) and prior bank 1 MTE3.
@@ -586,7 +618,12 @@ private:
     bool outPending_[kBufferCount] = {false, false};
     bool hasTaskHistory_ = false;
     bool hasPendingGmWrite_ = false;
+    bool stateHeadsDisjoint_ = false;
     uint64_t lastWriteHead_ = 0;
+    bool hasLastDecode_ = false;
+    uint64_t lastDecodeBatch_ = 0;
+    uint64_t lastDecodeKeyHead_ = 0;
+    int32_t lastDecodeSlot_ = 0;
     uint64_t seqBatch_ = 0;
     uint64_t seqStart_ = 0;
     uint64_t seqEnd_ = 0;
