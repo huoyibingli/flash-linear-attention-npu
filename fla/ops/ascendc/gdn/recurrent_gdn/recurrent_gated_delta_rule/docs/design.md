@@ -33,6 +33,18 @@ A2/A3 将四个布尔参数传入 arch22 模板，在 Stage 0 使用 `if constex
 host 按可用 AIV 数限制 blockDim，任务按连续区间均匀分配。
 例如 B=2、HK=2、HV=4 时共 8 个独立任务，每个任务独占一个请求和 value head。
 
+### 单 token 解码的核内调度
+
+沿用 `UpdateSeq` 的序列偏移缓存。当 State 为 FP32、当前请求只有一个 token、
+无 accepted 参数且相邻头的 State 地址区间互不重叠时，同核同请求的连续 V 头
+共用一个初始和写回索引。首个头必读 Q/K，之后仅在进入新 K 头时重新搬入、
+归一化并缩放 Q/K。V、门控和输出仍逐头独立。
+
+单步固定从 State bank 0 读、向 bank 1 写。保留 V→MTE2 保护 bank 0 的归约临时值。
+每组首头保留 MTE3→MTE2 等待，组内相邻独立头允许前一个头写回与下一个头读取
+重叠。覆写 bank 1 和输出前仍分别等待 MTE3→V。其他请求继续走 `RunHead`。
+沿用核任务结束时的 `DrainPendingFlags`，只消费实际发出的搬运事件。
+
 ### Stage 0：Vector，输入准备
 
 每次窗口最多 8 token。Q/K/V 按各自 stride 搬入双 raw bank，转为 FP32。

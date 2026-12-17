@@ -128,6 +128,18 @@ public:
             const uint64_t head = task % td_.valueHeads;
             UpdateSeq(batch);
             if (seqLength_ == 0) continue;
+            if constexpr (std::is_same<State, float>::value) {
+                // A strided view may interleave heads. Only overlap transfers
+                // when each head spans an independent interval of GM.
+                const uint64_t headSpan = (kHeadDim - 1) * td_.stateStrides[2] + kHeadDim;
+                if (seqLength_ == 1 && !td_.hasAcceptedTokens && td_.stateStrides[1] >= headSpan) {
+                    const uint64_t remaining = td_.valueHeads - head;
+                    const uint64_t count = remaining < end - task ? remaining : end - task;
+                    RunDecodeHeads(batch, head, seqStart_, count);
+                    task += count - 1;
+                    continue;
+                }
+            }
             RunHead(batch, head, seqStart_, static_cast<uint32_t>(seqLength_));
         }
         DrainPendingFlags();
@@ -153,7 +165,7 @@ private:
     }
 
     __aicore__ inline void CopyWindowMeta(uint32_t bank, uint64_t batch, uint64_t head,
-                                          uint64_t start, uint32_t position, uint32_t count)
+                                          uint64_t start, uint32_t position, uint32_t count, int32_t decodeSlot)
     {
         auto betaRaw = ub_.GetWithOffset<Beta>(kWindowTokens, kRawBaseOffset + bank * kRawBankBytes + kRawBetaOffset);
         auto gateRaw = ub_.GetWithOffset<Gate>(kWindowTokens, kRawBaseOffset + bank * kRawBankBytes + kRawGateOffset);
@@ -171,7 +183,7 @@ private:
             if (td_.hasGama) {
                 gateRaw.SetValue(i, static_cast<Gate>(gate_.GetValue((start + i) * td_.valueHeads + head)));
             }
-            slots.SetValue(i, indices_.GetValue(indexBase + i));
+            slots.SetValue(i, decodeSlot >= 0 ? decodeSlot : indices_.GetValue(indexBase + i));
         }
         // GM metadata is gathered once per window; all gate/beta arithmetic
         // below is vectorized over the padded window.
@@ -180,7 +192,7 @@ private:
 
     __aicore__ inline void PrepareWindow(uint32_t bank, uint64_t batch, uint64_t head,
                                          uint64_t start, uint32_t position, uint32_t count,
-                                         float aLog, float bias)
+                                         float aLog, float bias, bool reuseQk = false, int32_t decodeSlot = -1)
     {
         auto betaRaw = ub_.GetWithOffset<Beta>(kWindowTokens, kRawBaseOffset + bank * kRawBankBytes + kRawBetaOffset);
         auto gateRaw = ub_.GetWithOffset<Gate>(kWindowTokens, kRawBaseOffset + bank * kRawBankBytes + kRawGateOffset);
@@ -189,18 +201,23 @@ private:
             WaitFlag<HardEvent::V_MTE2>(rawFree_[bank]);
             rawPending_[bank] = false;
         }
-        CopyInput(bank, kQueryInput, start, keyHead, count);
-        CopyInput(bank, kKeyInput, start, keyHead, count);
+        // The three raw slices and their ready events are independent.
+        if (!reuseQk) {
+            CopyInput(bank, kQueryInput, start, keyHead, count);
+            CopyInput(bank, kKeyInput, start, keyHead, count);
+        }
         CopyInput(bank, kValueInput, start, head, count);
-        CopyWindowMeta(bank, batch, head, start, position, count);
-        WaitFlag<HardEvent::MTE2_V>(ready_[bank][kQueryInput]);
-        Cast(ub_.GetWithOffset<float>(kWindowElements, kQueryOffset),
-             ub_.GetWithOffset<bfloat16_t>(kWindowElements, kRawBaseOffset + bank * kRawBankBytes),
-             RoundMode::CAST_NONE, count * kHeadDim);
-        WaitFlag<HardEvent::MTE2_V>(ready_[bank][kKeyInput]);
-        Cast(ub_.GetWithOffset<float>(kWindowElements, kKeyOffset),
-             ub_.GetWithOffset<bfloat16_t>(kWindowElements, kRawBaseOffset + bank * kRawBankBytes + kRawInputBytes),
-             RoundMode::CAST_NONE, count * kHeadDim);
+        CopyWindowMeta(bank, batch, head, start, position, count, decodeSlot);
+        if (!reuseQk) {
+            WaitFlag<HardEvent::MTE2_V>(ready_[bank][kQueryInput]);
+            Cast(ub_.GetWithOffset<float>(kWindowElements, kQueryOffset),
+                 ub_.GetWithOffset<bfloat16_t>(kWindowElements, kRawBaseOffset + bank * kRawBankBytes),
+                 RoundMode::CAST_NONE, count * kHeadDim);
+            WaitFlag<HardEvent::MTE2_V>(ready_[bank][kKeyInput]);
+            Cast(ub_.GetWithOffset<float>(kWindowElements, kKeyOffset),
+                 ub_.GetWithOffset<bfloat16_t>(kWindowElements, kRawBaseOffset + bank * kRawBankBytes + kRawInputBytes),
+                 RoundMode::CAST_NONE, count * kHeadDim);
+        }
         WaitFlag<HardEvent::MTE2_V>(ready_[bank][kValueInput]);
         Cast(ub_.GetWithOffset<float>(kWindowElements, kValueOffset),
              ub_.GetWithOffset<bfloat16_t>(
@@ -284,14 +301,17 @@ private:
         PipeBarrier<PIPE_V>();
         SetFlag<HardEvent::V_MTE2>(rawFree_[bank]);
         rawPending_[bank] = true;
-        auto q = ub_.GetWithOffset<float>(kWindowElements, kQueryOffset);
-        auto k = ub_.GetWithOffset<float>(kWindowElements, kKeyOffset);
-        if constexpr (USE_QK_L2NORM) {
-            NormalizeWindow(q, count);
-            NormalizeWindow(k, count);
+        // ProcessToken only reads Q/K. A sibling V head must not scale Q twice.
+        if (!reuseQk) {
+            auto q = ub_.GetWithOffset<float>(kWindowElements, kQueryOffset);
+            auto k = ub_.GetWithOffset<float>(kWindowElements, kKeyOffset);
+            if constexpr (USE_QK_L2NORM) {
+                NormalizeWindow(q, count);
+                NormalizeWindow(k, count);
+            }
+            Muls(q, q, td_.scale, count * kHeadDim);
+            PipeBarrier<PIPE_V>();
         }
-        Muls(q, q, td_.scale, count * kHeadDim);
-        PipeBarrier<PIPE_V>();
         // ProcessToken reads the vector-produced beta/alpha through GetValue (S pipe).
         SetFlag<HardEvent::V_S>(vectorToScalar_);
         WaitFlag<HardEvent::V_S>(vectorToScalar_);
@@ -352,12 +372,16 @@ private:
         PipeBarrier<PIPE_V>();
     }
 
-    __aicore__ inline void LoadState(uint64_t slot, uint64_t head)
+    __aicore__ inline void LoadState(uint64_t slot, uint64_t head, bool independentHead = false)
     {
         SetFlag<HardEvent::V_MTE2>(taskUbFree_);
         WaitFlag<HardEvent::V_MTE2>(taskUbFree_);
-        SetFlag<HardEvent::MTE3_MTE2>(taskGmFree_);
-        WaitFlag<HardEvent::MTE3_MTE2>(taskGmFree_);
+        // In FP32 single-token decode MTE3 reads bank 1 of the previous
+        // head while MTE2 fills bank 0 for a distinct, non-overlapping head.
+        if (!independentHead) {
+            SetFlag<HardEvent::MTE3_MTE2>(taskGmFree_);
+            WaitFlag<HardEvent::MTE3_MTE2>(taskGmFree_);
+        }
         DataCopyExtParams params{kHeadDim, static_cast<uint32_t>(kHeadDim * sizeof(State)),
             static_cast<uint32_t>((td_.stateStrides[2] - kHeadDim) * sizeof(State)), 0, 0};
         DataCopyPadExtParams<State> padding{false, 0, 0, 0};
@@ -505,6 +529,25 @@ private:
                 WaitFlag<HardEvent::V_MTE2>(rawFree_[bank]);
                 rawPending_[bank] = false;
             }
+        }
+    }
+
+    __aicore__ inline void RunDecodeHeads(uint64_t batch, uint64_t firstHead, uint64_t token, uint64_t count)
+    {
+        const uint64_t index = td_.checkpointWidth ? batch * td_.checkpointWidth : token;
+        const int32_t slot = indices_.GetValue(index);
+        const uint64_t headsPerKey = td_.valueHeads / td_.keyHeads;
+        for (uint64_t i = 0; i < count; ++i) {
+            const uint64_t head = firstHead + i;
+            // A block may start in the middle of a GVA group.
+            const bool reuseQk = i != 0 && head % headsPerKey != 0;
+            LoadState(static_cast<uint64_t>(slot), head, i != 0);
+            const float aLog = td_.hasALog ? aLog_.GetValue(head) : 0.0f;
+            const float bias = td_.hasDtBias ? bias_.GetValue(head) : 0.0f;
+            PrepareWindow(0, batch, head, token, 0, 1, aLog, bias, reuseQk, slot);
+            // State and output are still protected by their MTE3_V free
+            // events in ProcessToken. The first head always waits for GM.
+            ProcessToken(0, head, token, 0, 1);
         }
     }
 

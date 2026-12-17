@@ -30,9 +30,13 @@ token 使用 FP32 显式递推，并覆盖二维 State 索引、accepted token �
 
 | 文件 | 数量 | 用途 |
 |---|---:|---|
-| `atk_recurrent_gated_delta_rule_arch22.json` | 200 | 正向精度与功能 |
-| `atk_recurrent_gated_delta_rule_arch22_mss.json` | 50 | 确定性和内存 |
-| `atk_recurrent_gated_delta_rule_arch22_perf.json` | 8 | dtype 组合性能 |
+| `atk_recurrent_gated_delta_rule_arch22.json` | 202 | 正向精度与功能 |
+| `atk_recurrent_gated_delta_rule_arch22_mss.json` | 52 | 确定性和内存 |
+| `atk_recurrent_gated_delta_rule_arch22_perf.json` | 9 | dtype 组合性能和 B32 GVA 解码 |
+
+RGDR-A201 使用 B32、HK8/HV16、FP32 State、BF16 输入和三项融合开关，覆盖核边界
+切入同一 K 头中间的情形。RGDR-A202 混合 prefix、空请求、单步和跨窗口请求，
+检查首 token 偏移及跨请求的 Q/K 失效。两者均使用逆序槽位。
 
 矩阵覆盖 8 种 dtype、12 种合法融合开关组合、GVA、变长、prefix、accepted
 token、合法非连续视图、连续调用和跨 8-token 窗口回绕。

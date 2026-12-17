@@ -1,4 +1,4 @@
-"""Generate 200 arch22 cases, eight dtype keys and all legal fusion flags."""
+"""Generate 202 arch22 cases, eight dtype keys and all legal fusion flags."""
 import itertools
 import json
 from pathlib import Path
@@ -33,6 +33,18 @@ def build_arch22_specs():
             spec['state_indices'] = list(range(spec['T']))
             spec.pop('accepted_tokens', None)
         specs.append(spec)
+    # GVA decode splits a key group at block boundaries on 40 AIVs.
+    # Include both a full decode batch and transitions in/out of the fast path.
+    for lengths, prefix in [([1] * 32, 0), ([1, 0, 1, 9, 1, 1], 2)]:
+        i = len(specs)
+        tokens = prefix + sum(lengths)
+        spec = dict(specs[1], case_id=i, seed=20260826 + i, name=f'arch22_{i:03}',
+                    design_id=f'RGDR-A{i+1:03}', HK=8, HV=16, B=len(lengths),
+                    seq_lengths=lengths, prefix_tokens=prefix, T=tokens,
+                    block_num=tokens, state_indices=list(reversed(range(tokens))),
+                    g_dtype='bf16', use_qk_l2norm_in_kernel=True,
+                    use_gate_in_kernel=True, use_beta_sigmoid_in_kernel=True)
+        specs.append(spec)
     return specs
 
 
@@ -52,10 +64,10 @@ def main():
         (folder / name).write_text(json.dumps(records, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
     write('atk_recurrent_gated_delta_rule_arch22.json', cases)
     # All twelve legal flag combinations, all eight keys and window rollover.
-    selected = [g * 8 + (g % 2) * 4 + j for g in range(12) for j in range(4)] + [198, 199]
+    selected = [g * 8 + (g % 2) * 4 + j for g in range(12) for j in range(4)] + [198, 199, 200, 201]
     write('atk_recurrent_gated_delta_rule_arch22_mss.json', [cases[i] for i in selected])
-    write('atk_recurrent_gated_delta_rule_arch22_perf.json', cases[:8])
-    print('accuracy=200 determinism/memory=50 performance=8')
+    write('atk_recurrent_gated_delta_rule_arch22_perf.json', cases[:8] + [cases[200]])
+    print('accuracy=202 determinism/memory=52 performance=9')
 
 if __name__ == '__main__':
     main()
